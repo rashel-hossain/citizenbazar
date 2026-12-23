@@ -1,0 +1,9 @@
+data
+data-demo
+node_modules
+.git
+.env
+.env.*
+*.env
+backup.db
+backup*.db
