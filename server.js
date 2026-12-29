@@ -18,11 +18,16 @@ CREATE TABLE IF NOT EXISTS signins(token TEXT PRIMARY KEY, acct INTEGER NOT NULL
 CREATE TABLE IF NOT EXISTS subscribers(phone TEXT PRIMARY KEY, created INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS activity(id INTEGER PRIMARY KEY, at INTEGER NOT NULL, who TEXT NOT NULL, what TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS products(id TEXT PRIMARY KEY, data TEXT NOT NULL, cost REAL);
+CREATE TABLE IF NOT EXISTS prices(id INTEGER PRIMARY KEY, at INTEGER NOT NULL, who TEXT NOT NULL, pid TEXT NOT NULL, was REAL NOT NULL, price REAL NOT NULL, wascost REAL, cost REAL);
+CREATE INDEX IF NOT EXISTS bypid ON prices(pid,at);
+CREATE TABLE IF NOT EXISTS stocklog(id INTEGER PRIMARY KEY, at INTEGER NOT NULL, who TEXT NOT NULL, pid TEXT NOT NULL, delta REAL NOT NULL, left REAL, why TEXT NOT NULL, note TEXT, code TEXT);
+CREATE INDEX IF NOT EXISTS stockpid ON stocklog(pid); CREATE INDEX IF NOT EXISTS stockcode ON stocklog(code);
 CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS orders(id INTEGER PRIMARY KEY, code TEXT UNIQUE NOT NULL, idem TEXT UNIQUE, created INTEGER NOT NULL, status TEXT NOT NULL,
  name TEXT NOT NULL, phone TEXT NOT NULL, place TEXT NOT NULL, address TEXT NOT NULL, slot TEXT, pay TEXT, note TEXT,
  kind TEXT NOT NULL, cart TEXT NOT NULL, bill TEXT NOT NULL, total INTEGER NOT NULL, remind INTEGER);
 CREATE INDEX IF NOT EXISTS byphone ON orders(phone);`);
+for (const c of ['stock', 'low']) if (!db.prepare('PRAGMA table_info(products)').all().some(x => x.name === c)) db.exec(`ALTER TABLE products ADD COLUMN ${c} REAL`); // stock NULL = not counted, low = warn at this amount
 // Adds starting products the database does not have yet. Never overwrites one edited in the admin panel.
 for (const p of PRODUCTS) db.prepare('INSERT OR IGNORE INTO products(id,data) VALUES(?,?)').run(p.id, JSON.stringify(p));
 
@@ -47,7 +52,25 @@ const UPLOADS = path.join(DATA, 'uploads'); fs.mkdirSync(UPLOADS, { recursive: t
 function tx(fn) { db.exec('BEGIN'); try { fn(); db.exec('COMMIT'); } catch (e) { db.exec('ROLLBACK'); throw e; } }
 const DAY = 864e5, STATUS = ['new', 'confirmed', 'packed', 'on the way', 'delivered', 'cancelled'];
 const cats = () => db.prepare('SELECT * FROM categories ORDER BY sort,id').all().map(c => ({ ...c, menu: !!c.menu, nodisc: !!c.nodisc }));
-const products = () => { const nd = new Map(cats().map(c => [c.name, c.nodisc])); return db.prepare('SELECT data,cost FROM products').all().map(r => { const p = JSON.parse(r.data); return { ...p, nodisc: !!nd.get(p.cat), cost: r.cost }; }).sort((a, b) => a.sort - b.sort); };
+const products = () => { const nd = new Map(cats().map(c => [c.name, c.nodisc])); return db.prepare('SELECT data,cost,stock,low FROM products').all().map(r => { const p = JSON.parse(r.data); return { ...p, nodisc: !!nd.get(p.cat), cost: r.cost, stock: r.stock, low: r.low }; }).sort((a, b) => a.sort - b.sort); };
+// ---- stock ----
+const r2 = n => +n.toFixed(2);
+function moveStock(who, p, left, why, note = '', code = null) { db.prepare('UPDATE products SET stock=? WHERE id=?').run(left, p.id); db.prepare('INSERT INTO stocklog(at,who,pid,delta,left,why,note,code) VALUES(?,?,?,?,?,?,?,?)').run(Date.now(), who, p.id, r2((left ?? 0) - (p.stock ?? 0)), left, why, note, code); }
+const heldBy = code => new Map(db.prepare('SELECT pid,-sum(delta) q FROM stocklog WHERE code=? GROUP BY pid').all(code).map(r => [r.pid, r2(r.q)])); // what an order has taken from stock
+// Makes an order hold exactly these lines: all of them when placed or reopened, none when cancelled. Products that are not counted are left alone.
+function holdStock(who, code, lines, why) {
+  const want = {}, held = heldBy(code), by = new Map(products().map(p => [p.id, p])); for (const l of lines) want[l.id] = (want[l.id] || 0) + l.q;
+  for (const id of new Set([...Object.keys(want), ...held.keys()])) {
+    const p = by.get(id), diff = r2((want[id] || 0) - (held.get(id) || 0)); if (!p || p.stock == null || !diff) continue;
+    const left = r2(p.stock - diff); if (diff > 0 && left < 0) throw new Bad(400, `Not enough stock of ${p.name}. Only ${p.stock} ${p.unit} left.`); moveStock(who, p, left, why, '', code);
+  }
+}
+// Price history: one row each time a selling or buying price really changes, from any page.
+const priced = (u, pid, old, price, cost) => { if (old.price !== price || (old.cost ?? null) !== cost) db.prepare('INSERT INTO prices(at,who,pid,was,price,wascost,cost) VALUES(?,?,?,?,?,?,?)').run(Date.now(), u.name, pid, old.price, price, old.cost ?? null, cost); };
+function withYesterday(list) { // prev = the selling price when today (Dhaka) began, changed = when the selling price last changed
+  const prev = new Map(db.prepare('SELECT pid,was,min(id) FROM prices WHERE at>=? GROUP BY pid').all(Date.parse(dkey(Date.now()) + 'T00:00:00Z') - DH).map(r => [r.pid, r.was])), last = new Map(db.prepare('SELECT pid,max(at) at FROM prices WHERE was<>price GROUP BY pid').all().map(r => [r.pid, r.at]));
+  return list.map(p => ({ ...p, prev: prev.get(p.id) ?? p.price, changed: last.get(p.id) || null }));
+}
 const publicProducts = () => products().map(({ cost, ...p }) => p);
 const settings = () => ({ ...SETTINGS, ...Object.fromEntries(db.prepare('SELECT k,v FROM settings').all().map(r => [r.k, JSON.parse(r.v)])) });
 const order = r => r && { ...r, idem: undefined, cart: JSON.parse(r.cart), bill: JSON.parse(r.bill) };
@@ -92,7 +115,7 @@ const sha = s => crypto.createHash('sha256').update(String(s)).digest();
 const newCode = () => 'CB-' + Array.from({ length: 6 }, () => 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'[crypto.randomInt(31)]).join('');
 
 const routes = {
-  'GET /api/catalog': () => ({ products: publicProducts(), settings: settings(), categories: cats().map(({ name, menu }) => ({ name, menu })) }),
+  'GET /api/catalog': () => ({ products: publicProducts().map(({ low, stock, ...p }) => ({ ...p, stock: stock == null || stock > p.step * 50 ? null : stock })), settings: settings(), categories: cats().map(({ name, menu }) => ({ name, menu })) }),
   'POST /api/orders': (req, b, res) => {
     limit(req, 'order', 100, 36e5);
     const idem = str(b.idem, 60, 'Order key'), old = db.prepare('SELECT code,total FROM orders WHERE idem=?').get(idem); if (old) return old;
@@ -111,6 +134,7 @@ const routes = {
     db.prepare('UPDATE orders SET remind=NULL WHERE phone=? AND kind=?').run(ph, kind);
     db.prepare('INSERT INTO orders(code,idem,created,status,name,phone,place,address,slot,pay,note,kind,cart,bill,total,remind,district,acct) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
       .run(code, idem, now, 'new', name, ph, place, address, str(b.slot, 120), str(b.pay, 40), str(b.note, 500), kind, JSON.stringify(cart), JSON.stringify(q), q.total, remind, district, acct);
+    holdStock('Customer', code, lines(q), 'Order');
     });
     if (fresh) welcome(res, acct);
     return { code, total: q.total, registered: fresh };
@@ -164,7 +188,7 @@ const routes = {
     if (can('orders.view')) { out.orders = rows.slice(0, 2000).map(order); out.newOrders = rows.filter(o => o.status === 'new').length; }
     if (can('customers.view')) { out.customers = customers(rows); out.subscribers = db.prepare('SELECT * FROM subscribers ORDER BY created DESC').all(); }
     if (can('buying.view')) out.buying = buying(rows, can('costs.view'));
-    if (can('products.view')) out.products = can('costs.view') ? products() : publicProducts();
+    if (can('products.view')) out.products = withYesterday(can('costs.view') ? products() : publicProducts());
     if (can('settings.edit')) out.settings = settings();
     if (can('users.edit')) { out.groups = db.prepare('SELECT * FROM groups ORDER BY id').all().map(g => ({ ...g, perms: JSON.parse(g.perms) })); out.users = db.prepare('SELECT id,username,name,grp,active FROM users ORDER BY name').all(); }
     return out;
@@ -172,12 +196,14 @@ const routes = {
   'GET /api/admin/dashboard': (req, b, res, query) => dashboard(query.get('range'), req.user.perms.includes('costs.view')),
   'POST /api/admin/order': (req, b) => {
     const o = order(db.prepare('SELECT * FROM orders WHERE id=?').get(num(b.id, 'Order'))); if (!o) throw new Bad(404, 'Order not found.');
-    if (b.status) { if (!STATUS.includes(b.status)) throw new Bad(400, 'Unknown status.'); log(req.user, `set order ${o.code} to ${b.status}`); db.prepare('UPDATE orders SET status=? WHERE id=?').run(b.status, o.id); if (b.status === 'cancelled') db.prepare('UPDATE orders SET remind=NULL WHERE id=?').run(o.id); }
+    if (b.status) { if (!STATUS.includes(b.status)) throw new Bad(400, 'Unknown status.'); tx(() => {
+      const off = b.status === 'cancelled'; if (off !== (o.status === 'cancelled')) holdStock(req.user.name, o.code, off ? [] : lines(o.bill), off ? 'Order cancelled' : 'Order reopened');
+      log(req.user, `set order ${o.code} to ${b.status}`); db.prepare('UPDATE orders SET status=? WHERE id=?').run(b.status, o.id); if (off) db.prepare('UPDATE orders SET remind=NULL WHERE id=?').run(o.id); }); }
     if (b.reminder === 'skip') db.prepare('UPDATE orders SET remind=? WHERE id=?').run(Date.now() + (o.kind === 'monthly' ? 30 : 7) * DAY, o.id);
     if (b.reminder === 'stop') db.prepare('UPDATE orders SET remind=NULL WHERE id=?').run(o.id);
     if (b.reprice) {
       if (o.status !== 'new') throw new Bad(400, 'Only new orders can be repriced.');
-      const q = quote(o.cart, publicProducts().map(p => ({ ...p, active: true })), settings(), o.place, o.district); // items already ordered stay on the order
+      const q = quote(o.cart, publicProducts().map(p => ({ ...p, active: true, stock: null })), settings(), o.place, o.district); // items already ordered stay on the order
       const gone = q.errors.find(e => e.startsWith('A product')); if (gone) throw new Bad(400, gone);
       db.prepare('UPDATE orders SET bill=?,total=? WHERE id=?').run(JSON.stringify(q), q.total, o.id); log(req.user, `updated prices of order ${o.code}`);
     }
@@ -185,15 +211,44 @@ const routes = {
   },
   'POST /api/admin/product': (req, b) => {
     const now = products(), old = now.find(p => p.id === b.id), three = v => { if (!Array.isArray(v) || v.length !== 3) throw new Bad(400, 'Give three bag quantities.'); return v.map(x => num(x, 'Package quantity', 0, 1000)); };
-    const p = { ...(old || { id: 'p' + crypto.randomBytes(4).toString('hex'), sort: Math.max(0, ...now.map(p => p.sort)) + 1, art: 'pack', color: '#c8201f' }) }; delete p.cost; delete p.nodisc;
+    const p = { ...(old || { id: 'p' + crypto.randomBytes(4).toString('hex'), sort: Math.max(0, ...now.map(p => p.sort)) + 1, art: 'pack', color: '#c8201f' }) }; for (const k of ['cost', 'nodisc', 'stock', 'low']) delete p[k];
     p.name = str(b.name, 80, 'Product name'); p.bn = str(b.bn, 80); p.kw = str(b.kw, 120); p.unit = str(b.unit, 20, 'Unit');
     if (!cats().some(c => c.name === b.cat)) throw new Bad(400, 'Choose a category.'); p.cat = b.cat;
     p.price = num(b.price, 'Price', 1); p.step = num(b.step, 'Step', .1, 100); p.monthly = three(b.monthly); p.weekly = three(b.weekly); p.active = !!b.active;
     if ([...p.monthly, ...p.weekly].some(q => Math.abs(q / p.step - Math.round(q / p.step)) > 1e-9)) throw new Bad(400, 'Bag quantities must be multiples of the step.');
     p.img = str(b.img, 500); if (p.img && !/^(https:\/\/|\/uploads\/[a-f0-9]+\.(jpg|png|webp)$)/.test(p.img)) throw new Bad(400, 'Upload a photo, or use a link that starts with https://');
     const cost = !req.user.perms.includes('costs.view') ? old?.cost ?? null : b.cost === '' || b.cost == null ? null : num(b.cost, 'Buying price');
-    db.prepare('INSERT INTO products(id,data,cost) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data,cost=excluded.cost').run(p.id, JSON.stringify(p), cost); log(req.user, `${old ? 'changed' : 'added'} product ${p.name}`); return { id: p.id };
+    db.prepare('INSERT INTO products(id,data,cost) VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data,cost=excluded.cost').run(p.id, JSON.stringify(p), cost); if (old) priced(req.user, p.id, old, p.price, cost); log(req.user, `${old ? 'changed' : 'added'} product ${p.name}`); return { id: p.id };
   },
+  // Daily prices: all changes are saved together, or none of them.
+  'POST /api/admin/prices': (req, b) => {
+    if (!Array.isArray(b.items) || !b.items.length || b.items.length > 1000) throw new Bad(400, 'Change at least one price first.');
+    const now = new Map(products().map(p => [p.id, p])), seeCost = req.user.perms.includes('costs.view');
+    tx(() => { for (const i of b.items) {
+      const old = now.get(i?.id); if (!old) throw new Bad(404, 'A product was not found. Reload the page.');
+      const price = 'price' in i ? num(i.price, `Selling price of ${old.name}`, 1) : old.price, cost = !seeCost || !('cost' in i) ? old.cost ?? null : i.cost === '' || i.cost == null ? null : num(i.cost, `Buying price of ${old.name}`);
+      const { cost: _, nodisc, stock, low, ...p } = old; db.prepare('UPDATE products SET data=?,cost=? WHERE id=?').run(JSON.stringify({ ...p, price }), cost, p.id); priced(req.user, p.id, old, price, cost); now.set(p.id, { ...old, price, cost });
+    } log(req.user, `updated prices of ${b.items.length} product${b.items.length > 1 ? 's' : ''}`); });
+    return { ok: true };
+  },
+  'GET /api/admin/pricelog': (req, b, res, query) => {
+    const seeCost = req.user.perms.includes('costs.view');
+    return { rows: db.prepare(`SELECT at,who,was,price${seeCost ? ',wascost,cost' : ''} FROM prices WHERE pid=? ${seeCost ? '' : 'AND was<>price '}ORDER BY id DESC LIMIT 60`).all(String(query.get('id'))) };
+  },
+  'POST /api/admin/stock': (req, b) => {
+    const p = products().find(p => p.id === b.id); if (!p) throw new Bad(404, 'A product was not found. Reload the page.');
+    const q = () => { const v = r2(num(b.q, 'Quantity', b.mode === 'set' ? 0 : .01)); return v; }, note = str(b.note, 120), who = req.user.name, was = p.stock ?? 0, say = t => log(req.user, `${t} ${p.name}`);
+    tx(() => {
+      if (b.mode === 'in') { const n = q(); moveStock(who, p, r2(was + n), 'Stock in', note); say(`added ${n} ${p.unit} to stock:`); }
+      else if (b.mode === 'out') { const n = q(); if (n > was) throw new Bad(400, `Only ${was} ${p.unit} of ${p.name} in stock.`); moveStock(who, p, r2(was - n), 'Taken out', note); say(`took ${n} ${p.unit} out of stock:`); }
+      else if (b.mode === 'set') { const n = q(); moveStock(who, p, n, 'Counted', note); say(`counted ${n} ${p.unit} in stock:`); }
+      else if (b.mode === 'off') { if (p.stock != null) moveStock(who, p, null, 'Stopped counting', note); say('stopped counting stock of'); }
+      else if (b.mode === 'low') db.prepare('UPDATE products SET low=? WHERE id=?').run(b.q === '' || b.q == null ? null : num(b.q, 'Warning level'), p.id);
+      else throw new Bad(400, 'Choose what to do with the stock.');
+    });
+    return { ok: true };
+  },
+  'GET /api/admin/stocklog': (req, b, res, query) => ({ rows: db.prepare('SELECT at,who,delta,left,why,note,code FROM stocklog WHERE pid=? ORDER BY id DESC LIMIT 60').all(String(query.get('id'))) }),
   'POST /api/admin/customer': (req, b) => {
     const a = db.prepare('SELECT * FROM accounts WHERE phone=?').get(phone(b.phone) || ''); if (!a) throw new Bad(404, 'This customer has no account.');
     const temp = Array.from({ length: 10 }, () => 'abcdefghjkmnpqrstuvwxyz23456789'[crypto.randomInt(31)]).join(''); db.prepare('UPDATE accounts SET hash=? WHERE id=?').run(hashPw(temp), a.id); db.prepare('DELETE FROM signins WHERE acct=?').run(a.id);
@@ -211,7 +266,7 @@ const routes = {
     if (b.remove) { if (used.length) throw new Bad(400, `Move its ${used.length} products to another category first.`); db.prepare('DELETE FROM categories WHERE id=?').run(old.id); log(req.user, `deleted category ${old.name}`); return { ok: true }; }
     const name = str(b.name, 50, 'Category name'), sort = num(b.sort, 'Position', 0, 999); if (db.prepare('SELECT 1 FROM categories WHERE name=? AND id<>?').get(name, old?.id || 0)) throw new Bad(400, 'A category with that name exists.');
     tx(() => {
-      if (old) { db.prepare('UPDATE categories SET name=?,sort=?,menu=?,nodisc=? WHERE id=?').run(name, sort, +!!b.menu, +!!b.nodisc, old.id); if (name !== old.name) for (const { cost, nodisc, ...p } of used) db.prepare('UPDATE products SET data=? WHERE id=?').run(JSON.stringify({ ...p, cat: name }), p.id); }
+      if (old) { db.prepare('UPDATE categories SET name=?,sort=?,menu=?,nodisc=? WHERE id=?').run(name, sort, +!!b.menu, +!!b.nodisc, old.id); if (name !== old.name) for (const { cost, nodisc, stock, low, ...p } of used) db.prepare('UPDATE products SET data=? WHERE id=?').run(JSON.stringify({ ...p, cat: name }), p.id); }
       else db.prepare('INSERT INTO categories(name,sort,menu,nodisc) VALUES(?,?,?,?)').run(name, sort, +!!b.menu, +!!b.nodisc);
     });
     log(req.user, `${old ? 'changed' : 'created'} category ${name}`); return { ok: true };
@@ -240,6 +295,7 @@ const routes = {
     for (const k in SETTINGS) if (k in b) {
       if (k === 'whatsapp') { if (!/^\d{10,15}$/.test(b[k])) throw new Bad(400, 'WhatsApp number: digits only, with country code.'); clean[k] = b[k]; }
       else if (k === 'facebook') { if (!/^https:\/\//.test(b[k])) throw new Bad(400, 'The Facebook link must start with https://'); clean[k] = str(b[k], 200); }
+      else if (k === 'instagram' || k === 'youtube') { const v = typeof b[k] === 'string' ? b[k].trim() : ''; if (v && !/^https:\/\//.test(v)) throw new Bad(400, `The ${k === 'youtube' ? 'YouTube' : 'Instagram'} link must start with https://`); clean[k] = v && str(v, 200); } // empty hides the icon
       else if (k === 'hours') clean[k] = typeof b[k] === 'string' ? b[k].trim().slice(0, 60) : '';
       else if (k === 'districts') { const d = Array.isArray(b[k]) ? DISTRICTS.filter(x => b[k].includes(x)) : []; if (!d.length) throw new Bad(400, 'Choose at least one delivery district.'); clean[k] = d; }
       else clean[k] = num(b[k], k, 0, k.endsWith('Off') ? 90 : 1e6);
@@ -247,7 +303,7 @@ const routes = {
     for (const k in clean) db.prepare('INSERT INTO settings(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v').run(k, JSON.stringify(clean[k])); log(req.user, 'changed shop settings'); return { ok: true };
   }
 };
-const NEED = { unsubscribe: 'customers.edit', customer: 'customers.edit', dashboard: 'dashboard.view', order: 'orders.edit', product: 'products.edit', photo: 'products.edit', category: 'categories.edit', settings: 'settings.edit', group: 'users.edit', user: 'users.edit' }; // data, logout and password need only a sign-in
+const NEED = { unsubscribe: 'customers.edit', customer: 'customers.edit', dashboard: 'dashboard.view', order: 'orders.edit', product: 'products.edit', prices: 'products.edit', pricelog: 'products.view', stock: 'products.edit', stocklog: 'products.view', photo: 'products.edit', category: 'categories.edit', settings: 'settings.edit', group: 'users.edit', user: 'users.edit' }; // data, logout and password need only a sign-in
 
 // ---- figures for the admin panel ----
 const lines = bill => bill.sections.flatMap(s => s.lines), DH = 6 * 36e5, dkey = t => new Date(t + DH).toISOString().slice(0, 10); // Dhaka calendar day
@@ -259,7 +315,7 @@ function customers(rows) {
 }
 function buying(rows, costs) {
   const t = {}, ps = products(), by = new Map(ps.map(p => [p.id, p])), open = rows.filter(o => ['new', 'confirmed'].includes(o.status));
-  for (const o of open) for (const l of lines(JSON.parse(o.bill))) (t[l.id] ??= { id: l.id, name: l.name, unit: l.unit, bn: by.get(l.id)?.bn, sort: by.get(l.id)?.sort ?? 0, cost: costs ? by.get(l.id)?.cost ?? null : undefined, q: 0 }).q += l.q;
+  for (const o of open) { const held = heldBy(o.code); for (const l of lines(JSON.parse(o.bill))) { const e = (t[l.id] ??= { id: l.id, name: l.name, unit: l.unit, bn: by.get(l.id)?.bn, sort: by.get(l.id)?.sort ?? 0, cost: costs ? by.get(l.id)?.cost ?? null : undefined, q: 0, held: 0 }), h = Math.min(l.q, held.get(l.id) || 0); e.q = r2(e.q + l.q); e.held = r2(e.held + h); held.set(l.id, (held.get(l.id) || 0) - h); } } // held = already set aside from our own stock, so it need not be bought
   return { orders: open.length, lines: Object.values(t).sort((a, b) => a.sort - b.sort) };
 }
 function dashboard(range, costs) {

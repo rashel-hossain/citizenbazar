@@ -3,9 +3,11 @@
 const CATS = ['Rice, atta & dal', 'Oil & spices', 'Meat & fish', 'Vegetables & fruit', 'Dairy, tea & snacks', 'Home & care', 'Kitchen & Cooking Appliances'];
 const MENU = CATS.filter(c => c !== 'Home & care'); // Home & care items stay in the monthly bag, search and All
 const isAppliance = p => !!p.nodisc; // no package discount, not counted in package minimums, not repeated on reorder
+// stock: a number when the shop counts this product, otherwise null (never runs out)
+const most = p => p.stock == null ? Infinity : +(Math.floor(p.stock / p.step + 1e-9) * p.step).toFixed(2), soldOut = p => most(p) <= 0;
 const SIZES = [['Small', '2-3 people'], ['Family', '4-5 people'], ['Large', '6+ people']];
 const SETTINGS = {
-  whatsapp: '8801759524916', facebook: 'https://www.facebook.com/citizenbazar',
+  whatsapp: '8801759524916', facebook: 'https://www.facebook.com/citizenbazar', instagram: 'https://www.instagram.com/citizenbazar', youtube: 'https://www.youtube.com/@citizenbazar',
   monthlyOff: 3, monthlyOffMin: 3000, monthlyMin: 1500,
   weeklyOff: 2, weeklyOffMin: 1000, weeklyMin: 700,
   shopMin: 500, officeFee: 0, homeFee: 60, outFee: 130, freeOver: 5000, districts: ['Dhaka'], hours: '', demo: 1
@@ -78,7 +80,7 @@ const MAXBAGS = 10, TITLES = { monthly: 'Monthly bag', weekly: 'Weekly bag', sho
 // cart = {monthly:{size,items:{id:qty}}, weekly:{size,items}, shop:{items}}
 // district matters for home delivery only: outside Dhaka has its own fee and no free delivery
 function quote(cart, products, s, place, district) {
-  const byId = new Map(products.map(p => [p.id, p])), sections = [], errors = [];
+  const byId = new Map(products.map(p => [p.id, p])), sections = [], errors = [], used = {};
   for (const key of ['monthly', 'weekly', 'shop']) {
     const c = cart && cart[key]; if (!c || typeof c.items !== 'object' || !c.items) continue;
     const lines = [], n = key === 'shop' || c.n === undefined ? 1 : c.n; // n = how many of the same bag
@@ -88,6 +90,7 @@ function quote(cart, products, s, place, district) {
       const p = byId.get(id);
       if (!p || !p.active) { errors.push(`${p ? p.name : 'A product'} is not available now. Please remove it.`); continue; }
       if (typeof q !== 'number' || !(q > 0) || q > p.step * 200 || Math.abs(q / p.step - Math.round(q / p.step)) > 1e-9) { errors.push(`Check the quantity of ${p.name}.`); continue; }
+      used[id] = (used[id] || 0) + q * n;
       lines.push({ id, name: p.name, unit: p.unit, q: +(q * n).toFixed(2), each: q, price: p.price, sum: Math.round(p.price * q) * n });
     }
     if (!lines.length) continue;
@@ -98,6 +101,7 @@ function quote(cart, products, s, place, district) {
     sections.push({ key, size, n, title: size === null ? TITLES[key] : `${TITLES[key]}, ${SIZES[size][1]}${n > 1 ? ` × ${n}` : ''}`, lines, sub, off });
     if (key !== 'shop' && food / n < s[key + 'Min']) errors.push(`${TITLES[key]} needs at least ৳${s[key + 'Min']} of groceries. Add ৳${s[key + 'Min'] - food / n} more.`);
   }
+  for (const id in used) { const p = byId.get(id); if (p.stock != null && used[id] > p.stock + 1e-9) errors.push(soldOut(p) ? `${p.name} is out of stock. Please remove it.` : `Only ${most(p)} ${p.unit} of ${p.name} left. Please lower the quantity.`); } // counted over all bags together
   const sub = sections.reduce((a, x) => a + x.sub, 0), off = sections.reduce((a, x) => a + x.off, 0);
   if (!sections.length && !errors.length) errors.push('Your cart is empty.');
   if (sections.length === 1 && sections[0].key === 'shop' && sub < s.shopMin) errors.push(`Regular orders start at ৳${s.shopMin}. Add ৳${s.shopMin - sub} more.`);
@@ -105,6 +109,6 @@ function quote(cart, products, s, place, district) {
   return { sections, sub, off, ship, total: sub - off + ship, errors };
 }
 const phone = v => { const d = String(v || '').replace(/[০-৯]/g, x => '০১২৩৪৫৬৭৮৯'.indexOf(x)).replace(/[\s\-+()]/g, '').replace(/^88/, ''); return /^01[3-9]\d{8}$/.test(d) ? d : null; };
-const api = { CATS, MENU, isAppliance, SIZES, SETTINGS, PRODUCTS, TITLES, MAXBAGS, quote, phone };
+const api = { CATS, MENU, isAppliance, SIZES, SETTINGS, PRODUCTS, TITLES, MAXBAGS, quote, phone, most, soldOut };
 if (typeof module === 'object' && module.exports) module.exports = api; else root.Bazar = api;
 })(typeof self === 'undefined' ? this : self);
